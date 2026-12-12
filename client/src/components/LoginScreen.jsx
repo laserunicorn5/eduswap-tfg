@@ -12,8 +12,9 @@ export default function LoginScreen({ onLoginSuccess }) {
     e.preventDefault();
     setError('');
 
-    if (!email.toLowerCase().endsWith('@uoc.edu')) {
-      setError('Please use your official university email (@uoc.edu).');
+    const isEduEmail = /^[^\s@]+@[^\s@]+\.edu$/i.test(email.trim());
+    if (!isEduEmail) {
+      setError('Please use a valid university email ending in .edu (e.g., name@uoc.edu).');
       return;
     }
 
@@ -21,7 +22,7 @@ export default function LoginScreen({ onLoginSuccess }) {
     try {
       const endpoint = isRegister ? '/api/auth/register' : '/api/auth/login';
       const payload = isRegister
-        ? { full_name: fullName, email, password }
+        ? { full_name: fullName, email }
         : { email, password };
 
       const res = await fetch(`http://localhost:5000${endpoint}`, {
@@ -43,7 +44,6 @@ export default function LoginScreen({ onLoginSuccess }) {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50">
-      {/* Top Navbar */}
       <header className="w-full bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between">
         <div className="flex items-center gap-2 font-bold text-slate-900 text-lg">
           <span>🎓</span>
@@ -61,11 +61,9 @@ export default function LoginScreen({ onLoginSuccess }) {
         </nav>
       </header>
 
-      {/* Two-tone background matching the mockup */}
       <main className="relative flex-1 flex items-center justify-center px-4">
         <div className="absolute inset-x-0 top-0 h-1/2 bg-slate-600" />
 
-        {/* Auth Card */}
         <div className="relative z-10 w-full max-w-md bg-white rounded-xl shadow-lg border border-slate-200 p-8 space-y-6">
           <div className="text-center">
             <h1 className="text-2xl font-bold text-slate-900 flex items-center justify-center gap-2">
@@ -101,11 +99,11 @@ export default function LoginScreen({ onLoginSuccess }) {
 
             <div>
               <label className="block text-sm font-medium text-slate-700">
-                University Email
+                University Email (.edu)
               </label>
               <input
                 type="email"
-                placeholder="lneto@uoc.edu"
+                placeholder="student@uoc.edu"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
@@ -138,7 +136,7 @@ export default function LoginScreen({ onLoginSuccess }) {
 
           <div className="text-center space-y-2 pt-2 border-t border-slate-100">
             <p className="text-xs text-slate-500">
-              New verified students automatically receive <strong>1 Introductory Time Credit</strong> on onboarding.
+              Verified <strong>.edu</strong> students automatically receive <strong>1 Introductory Time Credit</strong> on onboarding.
             </p>
             <button
               type="button"
@@ -150,7 +148,7 @@ export default function LoginScreen({ onLoginSuccess }) {
             >
               {isRegister
                 ? 'Already have an account? Sign In'
-                : 'New student? Register & get 1 Free Credit'}
+                : 'New student? Register with your .edu email'}
             </button>
           </div>
         </div>

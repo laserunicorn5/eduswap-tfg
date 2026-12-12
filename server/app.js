@@ -7,9 +7,13 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+const isLocalDb =
+  process.env.DATABASE_URL?.includes('localhost') ||
+  process.env.DATABASE_URL?.includes('127.0.0.1');
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: { rejectUnauthorized: false },
+  ssl: isLocalDb ? false : { rejectUnauthorized: false },
 });
 
 // 1. HEALTH CHECK
@@ -25,15 +29,18 @@ app.get('/api/health', async (req, res) => {
 // 2. AUTH & COLD-START ONBOARDING (UC-01)
 app.post('/api/auth/register', async (req, res) => {
   const { full_name, email } = req.body;
-  if (!full_name || !email || !email.toLowerCase().endsWith('@uoc.edu')) {
-    return res.status(400).json({ error: 'Only @uoc.edu emails are allowed.' });
+  const cleanEmail = email ? email.toLowerCase().trim() : '';
+  const isValidEdu = /^[^\s@]+@[^\s@]+\.edu$/.test(cleanEmail);
+
+  if (!full_name || !isValidEdu) {
+    return res.status(400).json({ error: 'Only valid university .edu emails are allowed.' });
   }
   try {
     const result = await pool.query(
       `INSERT INTO users (full_name, email)
        VALUES ($1, $2)
        RETURNING id, full_name, email, role, credit_balance`,
-      [full_name.trim(), email.toLowerCase().trim()]
+      [full_name.trim(), cleanEmail]
     );
     res.status(201).json({ user: result.rows[0] });
   } catch (err) {
@@ -61,7 +68,7 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// 3. SKILLS CATALOG (UC-02 & FR-02/FR-03)
+// 3. SKILLS CATALOG & MANAGEMENT (UC-02 & FR-02/FR-03)
 app.get('/api/skills', async (req, res) => {
   try {
     const result = await pool.query(`
@@ -75,6 +82,22 @@ app.get('/api/skills', async (req, res) => {
     res.json({ skills: result.rows });
   } catch (err) {
     res.status(500).json({ error: 'Failed to load skills.' });
+  }
+});
+
+// Fetch all skills owned by a specific tutor (including paused/inactive ones)
+app.get('/api/skills/user/:userId', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, tutor_id, title, category, description, is_active
+       FROM skills
+       WHERE tutor_id = $1
+       ORDER BY id DESC`,
+      [req.params.userId]
+    );
+    res.json({ skills: result.rows });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load your skills.' });
   }
 });
 
@@ -93,6 +116,111 @@ app.post('/api/skills', async (req, res) => {
     res.status(201).json({ skill: result.rows[0] });
   } catch (err) {
     res.status(500).json({ error: 'Failed to create skill.' });
+  }
+});
+
+// Edit or pause/resume an existing skill (owner only)
+app.put('/api/skills/:id', async (req, res) => {
+  const { id } = req.params;
+  const { tutor_id, title, category, description, is_active } = req.body;
+
+  if (!tutor_id) {
+    return res.status(400).json({ error: 'tutor_id is required.' });
+  }
+  try {
+    const existing = await pool.query('SELECT * FROM skills WHERE id = $1', [id]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ error: 'Skill not found.' });
+    }
+    const skill = existing.rows[0];
+    if (Number(skill.tutor_id) !== Number(tutor_id)) {
+      return res.status(403).json({ error: 'You can only edit your own skills.' });
+    }
+
+    const updatedTitle = title !== undefined ? title.trim() : skill.title;
+    const updatedCategory = category !== undefined ? category.trim() : skill.category;
+    const updatedDescription = description !== undefined ? description.trim() : skill.description;
+    const updatedActive = typeof is_active === 'boolean' ? is_active : skill.is_active;
+
+    if (!updatedTitle || !updatedCategory || !updatedDescription) {
+      return res.status(400).json({ error: 'Title, category, and description cannot be empty.' });
+    }
+
+    const result = await pool.query(
+      `UPDATE skills
+       SET title = $1, category = $2, description = $3, is_active = $4
+       WHERE id = $5
+       RETURNING *`,
+      [updatedTitle, updatedCategory, updatedDescription, updatedActive, id]
+    );
+    res.json({ skill: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to update skill.' });
+  }
+});
+
+// Safely delete (or archive if historical ledger sessions exist) a skill
+app.delete('/api/skills/:id', async (req, res) => {
+  const { id } = req.params;
+  const tutor_id = req.body?.tutor_id || req.query.tutor_id;
+
+  if (!tutor_id) {
+    return res.status(400).json({ error: 'tutor_id is required.' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const skillRes = await client.query('SELECT * FROM skills WHERE id = $1 FOR UPDATE', [id]);
+    if (skillRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Skill not found.' });
+    }
+    if (Number(skillRes.rows[0].tutor_id) !== Number(tutor_id)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'You can only delete your own skills.' });
+    }
+
+    const activeSessions = await client.query(
+      `SELECT COUNT(*)::int AS count
+       FROM sessions
+       WHERE skill_id = $1 AND status IN ('PENDING', 'ACCEPTED', 'DISPUTED')`,
+      [id]
+    );
+    if (activeSessions.rows[0].count > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        error: 'Cannot delete a skill with active sessions. Cancel or complete them first.',
+      });
+    }
+
+    const totalSessions = await client.query(
+      'SELECT COUNT(*)::int AS count FROM sessions WHERE skill_id = $1',
+      [id]
+    );
+
+    if (totalSessions.rows[0].count > 0) {
+      // Preserve FK integrity and immutable ledger by deactivating instead of hard-deleting
+      await client.query('UPDATE skills SET is_active = FALSE WHERE id = $1', [id]);
+      await client.query('COMMIT');
+      return res.json({
+        action: 'archived',
+        message: 'Skill has past sessions in the ledger, so it was deactivated (hidden from Explore).',
+      });
+    }
+
+    await client.query('DELETE FROM skills WHERE id = $1', [id]);
+    await client.query('COMMIT');
+    res.json({
+      action: 'deleted',
+      message: 'Skill permanently deleted.',
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'Failed to delete skill.' });
+  } finally {
+    client.release();
   }
 });
 
@@ -187,14 +315,27 @@ app.post('/api/sessions/book', async (req, res) => {
   }
 });
 
-// Get all sessions for a user (as Learner or Tutor)
+// Get all sessions for a user (as Learner or Tutor) + incoming message metadata
 app.get('/api/sessions/user/:userId', async (req, res) => {
   const { userId } = req.params;
   try {
     const result = await pool.query(
       `SELECT s.*, sk.title AS skill_title, sk.category,
               l.full_name AS learner_name, t.full_name AS tutor_name,
-              ct.status AS escrow_status, ct.amount
+              ct.status AS escrow_status, ct.amount,
+              COALESCE(
+                (SELECT json_agg(json_build_object(
+                  'id', m.id,
+                  'sender_id', m.sender_id,
+                  'sender_name', u.full_name,
+                  'content', m.content,
+                  'sent_at', m.sent_at
+                ) ORDER BY m.id DESC)
+                FROM messages m
+                JOIN users u ON m.sender_id = u.id
+                WHERE m.session_id = s.id AND m.sender_id <> $1),
+                '[]'::json
+              ) AS incoming_messages
        FROM sessions s
        JOIN skills sk ON s.skill_id = sk.id
        JOIN users l ON s.learner_id = l.id
@@ -360,6 +501,64 @@ app.patch('/api/sessions/:id/cancel', async (req, res) => {
   } catch (err) {
     await client.query('ROLLBACK');
     res.status(500).json({ error: 'Failed to cancel session.' });
+  } finally {
+    client.release();
+  }
+});
+
+// DELETE A CANCELED & REFUNDED SESSION (Preserves immutable ledger for active/transferred credits)
+app.delete('/api/sessions/:id', async (req, res) => {
+  const { id } = req.params;
+  const user_id = req.body?.user_id || req.query.user_id;
+
+  if (!user_id) {
+    return res.status(400).json({ error: 'user_id is required.' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const sRes = await client.query(
+      `SELECT s.*, ct.status AS escrow_status
+       FROM sessions s
+       JOIN credit_transactions ct ON ct.session_id = s.id
+       WHERE s.id = $1
+       FOR UPDATE OF s`,
+      [id]
+    );
+
+    if (sRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Session not found.' });
+    }
+
+    const session = sRes.rows[0];
+    const isParticipant =
+      Number(user_id) === Number(session.learner_id) ||
+      Number(user_id) === Number(session.tutor_id);
+
+    if (!isParticipant) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Unauthorized to delete this session.' });
+    }
+
+    if (session.status !== 'CANCELED' || session.escrow_status !== 'REFUNDED') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        error: 'Only canceled and refunded sessions can be deleted to preserve the credit ledger.',
+      });
+    }
+
+    await client.query('DELETE FROM messages WHERE session_id = $1', [id]);
+    await client.query('DELETE FROM credit_transactions WHERE session_id = $1', [id]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [id]);
+
+    await client.query('COMMIT');
+    res.json({ deleted_session_id: Number(id) });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: 'Failed to delete session.' });
   } finally {
     client.release();
   }
